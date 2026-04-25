@@ -1,0 +1,192 @@
+"""
+app.py
+FastAPI server for EvoAI Lab.
+Exposes REST endpoints and WebSocket for the React frontend.
+"""
+import asyncio
+import json
+import os
+from pathlib import Path
+
+from fastapi import FastAPI, WebSocket, WebSocketDisconnect
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel
+
+from backend.env.evoai_env import EvoAIEnv
+
+# ── App setup ──────────────────────────────────────────────────────────────
+app = FastAPI(title="EvoAI Lab", description="Self-improving LLM calibration environment")
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+# ── Environment singleton (lazy-initialised at startup) ────────────────────
+env: EvoAIEnv | None = None
+
+
+@app.on_event("startup")
+async def startup_event():
+    global env
+    env = EvoAIEnv()
+
+
+@app.on_event("shutdown")
+async def shutdown_event():
+    if env is not None:
+        env.close()
+
+
+# ── Request models ─────────────────────────────────────────────────────────
+class RunStepsRequest(BaseModel):
+    n: int = 1
+
+
+# ── REST endpoints ─────────────────────────────────────────────────────────
+
+@app.get("/api/state")
+async def get_state():
+    """Return the current environment state."""
+    return env.state()
+
+
+@app.get("/api/reward-curve")
+async def get_reward_curve():
+    """Return the full reward history."""
+    return env.pipeline.dataset_builder.get_reward_curve()
+
+
+@app.get("/api/failures")
+async def get_failures(n: int = 10):
+    """Return the n most recent learning moments."""
+    return env.pipeline.dataset_builder.get_recent_failures(n)
+
+
+@app.get("/api/calibration-map")
+async def get_calibration_map():
+    """Return the current calibration map as serialisable dict."""
+    return env.pipeline.calibration_map.to_dict()
+
+
+@app.post("/api/reset")
+async def reset_env():
+    """Reset the environment and return the initial state."""
+    return env.reset()
+
+
+@app.post("/api/run-steps")
+async def run_steps(body: RunStepsRequest):
+    """Run n training steps and return the final state."""
+    results = []
+    for _ in range(body.n):
+        result = await env.step()
+        results.append(result)
+    return {
+        "steps_run": body.n,
+        "final_state": env.state(),
+        "results": results,
+    }
+
+
+# ── WebSocket — live step streaming ───────────────────────────────────────
+
+@app.websocket("/ws/live")
+async def websocket_live(websocket: WebSocket):
+    """
+    Stream training step results in real time.
+    On connect: send current state.
+    Then run steps continuously; send each step result as JSON.
+    On disconnect: stop cleanly.
+    """
+    await websocket.accept()
+
+    # ── Failure tracking ───────────────────────────────────────────────────
+    MAX_BACKOFF_SECS = 60        # cap on wait between retries
+    PAUSE_AFTER     = 5         # consecutive failures → pause + notify frontend
+    STOP_AFTER      = 10        # consecutive failures → stop loop + notify frontend
+    consecutive_failures = 0
+
+    async def _send(payload: dict):
+        await websocket.send_text(json.dumps(payload))
+
+    try:
+        # Send initial state immediately on connect
+        initial_state = env.state()
+        await _send(initial_state)
+
+        # Continuous step loop with failure-aware backoff
+        while True:
+            try:
+                step_result = await env.step()
+                info = step_result.get("info", {})
+                skipped = info.get("skipped", False)
+
+                # Successful step — reset failure counter
+                consecutive_failures = 0
+
+                payload = {
+                    "step": step_result.get("observation", {}).get("step", 0),
+                    "calibration_map": step_result.get("observation", {}).get("calibration_map", {}),
+                    "zone_counts": {
+                        "zone_c": step_result.get("observation", {}).get("zone_c_count", 0),
+                        "zone_b": step_result.get("observation", {}).get("zone_b_count", 0),
+                        "green":  step_result.get("observation", {}).get("green_count", 0),
+                    },
+                    "skipped":          skipped,
+                    "failure":          info.get("failure"),
+                    "difficulty_tier":  step_result.get("difficulty_tier", 2),
+                    "total_moments":    env.pipeline.dataset_builder.get_total_moments(),
+                    "error":            None,
+                }
+                if not skipped:
+                    payload["reward"] = step_result.get("reward", 0.0)
+
+                await _send(payload)
+                await asyncio.sleep(1.0)
+
+            except WebSocketDisconnect:
+                break
+
+            except Exception as e:
+                consecutive_failures += 1
+                # Exponential backoff: 3s, 6s, 12s, 24s, capped at MAX_BACKOFF_SECS
+                backoff = min(3 * (2 ** (consecutive_failures - 1)), MAX_BACKOFF_SECS)
+                err_msg = str(e)[:200]
+                print(f"[WS] Step error #{consecutive_failures}: {err_msg} — waiting {backoff}s")
+
+                # Notify the frontend of the error so the UI can show a warning
+                try:
+                    await _send({
+                        "error": err_msg,
+                        "consecutive_failures": consecutive_failures,
+                        "paused": consecutive_failures >= PAUSE_AFTER,
+                        "stopped": consecutive_failures >= STOP_AFTER,
+                    })
+                except Exception:
+                    pass  # websocket may have closed
+
+                if consecutive_failures >= STOP_AFTER:
+                    print(f"[WS] {STOP_AFTER} consecutive failures — stopping loop. Restart backend or reset.")
+                    break
+
+                if consecutive_failures >= PAUSE_AFTER:
+                    print(f"[WS] {PAUSE_AFTER} consecutive failures — pausing {backoff}s before retry.")
+
+                await asyncio.sleep(backoff)
+
+    except WebSocketDisconnect:
+        pass
+    except Exception as e:
+        print(f"[WS] Connection error: {e}")
+    finally:
+        print("[WS] Client disconnected cleanly.")
+
+
+# ── Serve React frontend (production build) ────────────────────────────────
+_frontend_dist = Path(__file__).parent / "frontend" / "dist"
+if _frontend_dist.exists():
+    app.mount("/", StaticFiles(directory=str(_frontend_dist), html=True), name="static")
