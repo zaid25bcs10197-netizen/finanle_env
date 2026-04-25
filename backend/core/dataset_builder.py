@@ -99,6 +99,9 @@ class DatasetBuilder:
         with open(reward_path, "w", encoding="utf-8") as f:
             json.dump(self.reward_log, f, indent=2, ensure_ascii=False)
 
+        # Clear only pending pair buffer after successful append to avoid duplicates.
+        self.training_pairs = []
+
     def get_reward_curve(self) -> list:
         """Return the full reward log."""
         return self.reward_log

@@ -9,6 +9,7 @@ import httpx
 from backend.core.calibration_map import CalibrationMap, ZONE_C, ZONE_B, ZONE_GREEN
 
 _GROQ_URL = "https://api.groq.com/openai/v1/chat/completions"
+_USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
 
 _STUDENT_SYSTEM = (
     "You are a knowledgeable assistant. Answer the question directly and concisely. "
@@ -58,6 +59,7 @@ class CalibrationProbe:
         headers = {
             "Authorization": f"Bearer {self.groq_api_key}",
             "Content-Type": "application/json",
+            "User-Agent": _USER_AGENT,
         }
         payload = {
             "model": self.student_model,

@@ -12,6 +12,7 @@ import httpx
 from backend.core.calibration_map import CalibrationMap
 
 _GROQ_URL = "https://api.groq.com/openai/v1/chat/completions"
+_USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
 
 _TIER_DESCRIPTIONS = {
     1: "EASY — single-concept, one-step problems. No tricks. Basic recall.",
@@ -132,6 +133,7 @@ class Adversary:
         headers = {
             "Authorization": f"Bearer {self.groq_api_key}",
             "Content-Type": "application/json",
+            "User-Agent": _USER_AGENT,
         }
         payload = {
             "model": self.model,

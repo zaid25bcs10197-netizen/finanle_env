@@ -8,7 +8,7 @@ import json
 import os
 from pathlib import Path
 
-from fastapi import FastAPI, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
@@ -27,6 +27,14 @@ app.add_middleware(
 
 # ── Environment singleton (lazy-initialised at startup) ────────────────────
 env: EvoAIEnv | None = None
+_step_lock = asyncio.Lock()
+_WS_STEP_INTERVAL_SECS = float(os.environ.get("EVOAI_WS_STEP_INTERVAL_SECS", "6.0"))
+
+
+def _require_env() -> EvoAIEnv:
+    if env is None:
+        raise HTTPException(status_code=503, detail="Environment is not initialized")
+    return env
 
 
 @app.on_event("startup")
@@ -51,43 +59,51 @@ class RunStepsRequest(BaseModel):
 @app.get("/api/state")
 async def get_state():
     """Return the current environment state."""
-    return env.state()
+    return _require_env().state()
 
 
 @app.get("/api/reward-curve")
 async def get_reward_curve():
     """Return the full reward history."""
-    return env.pipeline.dataset_builder.get_reward_curve()
+    current_env = _require_env()
+    return current_env.pipeline.dataset_builder.get_reward_curve()
 
 
 @app.get("/api/failures")
 async def get_failures(n: int = 10):
     """Return the n most recent learning moments."""
-    return env.pipeline.dataset_builder.get_recent_failures(n)
+    current_env = _require_env()
+    return current_env.pipeline.dataset_builder.get_recent_failures(n)
 
 
 @app.get("/api/calibration-map")
 async def get_calibration_map():
     """Return the current calibration map as serialisable dict."""
-    return env.pipeline.calibration_map.to_dict()
+    current_env = _require_env()
+    return current_env.pipeline.calibration_map.to_dict()
 
 
 @app.post("/api/reset")
 async def reset_env():
     """Reset the environment and return the initial state."""
-    return env.reset()
+    current_env = _require_env()
+    async with _step_lock:
+        return current_env.reset()
 
 
 @app.post("/api/run-steps")
 async def run_steps(body: RunStepsRequest):
     """Run n training steps and return the final state."""
+    current_env = _require_env()
+    n = max(1, min(int(body.n), 200))
     results = []
-    for _ in range(body.n):
-        result = await env.step()
-        results.append(result)
+    async with _step_lock:
+        for _ in range(n):
+            result = await current_env.step()
+            results.append(result)
     return {
-        "steps_run": body.n,
-        "final_state": env.state(),
+        "steps_run": n,
+        "final_state": current_env.state(),
         "results": results,
     }
 
@@ -103,6 +119,11 @@ async def websocket_live(websocket: WebSocket):
     On disconnect: stop cleanly.
     """
     await websocket.accept()
+    current_env = env
+    if current_env is None:
+        await websocket.send_text(json.dumps({"error": "Environment is not initialized"}))
+        await websocket.close(code=1011)
+        return
 
     # ── Failure tracking ───────────────────────────────────────────────────
     MAX_BACKOFF_SECS = 60        # cap on wait between retries
@@ -115,13 +136,14 @@ async def websocket_live(websocket: WebSocket):
 
     try:
         # Send initial state immediately on connect
-        initial_state = env.state()
+        initial_state = current_env.state()
         await _send(initial_state)
 
         # Continuous step loop with failure-aware backoff
         while True:
             try:
-                step_result = await env.step()
+                async with _step_lock:
+                    step_result = await current_env.step()
                 info = step_result.get("info", {})
                 skipped = info.get("skipped", False)
 
@@ -138,15 +160,15 @@ async def websocket_live(websocket: WebSocket):
                     },
                     "skipped":          skipped,
                     "failure":          info.get("failure"),
-                    "difficulty_tier":  step_result.get("difficulty_tier", 2),
-                    "total_moments":    env.pipeline.dataset_builder.get_total_moments(),
+                    "difficulty_tier":  info.get("difficulty_tier", 2),
+                    "total_moments":    current_env.pipeline.dataset_builder.get_total_moments(),
                     "error":            None,
                 }
                 if not skipped:
                     payload["reward"] = step_result.get("reward", 0.0)
 
                 await _send(payload)
-                await asyncio.sleep(1.0)
+                await asyncio.sleep(_WS_STEP_INTERVAL_SECS)
 
             except WebSocketDisconnect:
                 break

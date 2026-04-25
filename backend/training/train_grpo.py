@@ -69,24 +69,30 @@ def load_dataset_from_disk(path: str = _DATA_PATH) -> Dataset:
 def reward_function(completions, **kwargs) -> list:
     """
     Reward function for GRPOTrainer.
-    Maps each completion's index to its stored reward from the EvoAI reward log.
-    Falls back to 0.0 if no matching log entry.
+    Uses row-level reward values from the training batch when available.
+    Falls back to 0.0 if no reward column is provided.
     """
-    reward_log = []
-    if Path(_REWARD_LOG_PATH).exists():
-        try:
-            with open(_REWARD_LOG_PATH, "r", encoding="utf-8") as f:
-                reward_log = json.load(f)
-        except (json.JSONDecodeError, OSError):
-            reward_log = []
+    raw_rewards = kwargs.get("reward")
+    if raw_rewards is None:
+        return [0.0 for _ in completions]
 
-    rewards = []
-    for i, completion in enumerate(completions):
-        if i < len(reward_log):
-            rewards.append(float(reward_log[i].get("reward", 0.0)))
-        else:
-            rewards.append(0.0)
-    return rewards
+    if hasattr(raw_rewards, "tolist"):
+        values = raw_rewards.tolist()
+    elif isinstance(raw_rewards, (int, float)):
+        values = [float(raw_rewards)]
+    else:
+        values = list(raw_rewards)
+
+    normalized = []
+    for value in values:
+        try:
+            normalized.append(float(value))
+        except (TypeError, ValueError):
+            normalized.append(0.0)
+
+    if len(normalized) < len(completions):
+        normalized.extend([0.0] * (len(completions) - len(normalized)))
+    return normalized[: len(completions)]
 
 
 def main():

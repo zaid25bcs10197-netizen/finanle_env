@@ -11,6 +11,8 @@ build/
 .eggs/
 venv/
 env/
+!backend/env/
+!backend/env/**
 .env
 .venv/
 

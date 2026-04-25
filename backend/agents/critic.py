@@ -9,6 +9,7 @@ import re
 import httpx
 
 _GROQ_URL = "https://api.groq.com/openai/v1/chat/completions"
+_USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
 
 _CRITIC_SYSTEM = (
     "You are a reasoning quality evaluator. "
@@ -79,6 +80,7 @@ class Critic:
         headers = {
             "Authorization": f"Bearer {self.groq_api_key}",
             "Content-Type": "application/json",
+            "User-Agent": _USER_AGENT,
         }
         payload = {
             "model": self.model,

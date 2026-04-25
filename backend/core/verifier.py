@@ -7,16 +7,19 @@ import re
 import json
 import subprocess
 import os
+import sys
 import warnings
 import httpx
 
 _GROQ_URL = "https://api.groq.com/openai/v1/chat/completions"
+_USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
 
 
 def _groq_headers(api_key: str) -> dict:
     return {
         "Authorization": f"Bearer {api_key}",
         "Content-Type": "application/json",
+        "User-Agent": _USER_AGENT,
     }
 
 
@@ -144,7 +147,7 @@ class Verifier:
             code = code_blocks[0].strip()
             try:
                 result = subprocess.run(
-                    ["python3", "-c", code],
+                    [sys.executable, "-c", code],
                     timeout=5,
                     capture_output=True,
                     text=True,
